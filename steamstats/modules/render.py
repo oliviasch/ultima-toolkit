@@ -197,6 +197,22 @@ def _render_achievements(achievements, game):
     return "".join(cells)
 
 
+def _render_game_sets(game):
+    """keep the usual single grid, adding a heading row when a game has sets"""
+    sets = [s for s in (game.get("sets") or []) if s.get("achievements")]
+    if len(sets) < 2:
+        return _render_achievements(game["achievements"], game["name"])
+    cells = []
+    for s in sets:
+        complete = s["total"] and s["earned"] == s["total"]
+        cells.append(t("achievement_set.html",
+                       name=esc(s.get("name") or "Base game"),
+                       detail=esc(f'{s["earned"]} of {s["total"]}'),
+                       state=" complete" if complete else ""))
+        cells.append(_render_achievements(s["achievements"], game["name"]))
+    return "".join(cells)
+
+
 def render_profile(p, order=DEFAULT_ORDER, tag=""):
     order = order if order in dict(SORTS) else DEFAULT_ORDER
     tag = " ".join(str(tag or "").split())
@@ -312,7 +328,7 @@ def render_profile(p, order=DEFAULT_ORDER, tag=""):
                       earned=g["earned"],
                       total=g["total"],
                       badge=badge,
-                      achievements=_render_achievements(g["achievements"], g["name"])))
+                      achievements=_render_game_sets(g)))
 
     if p["rarest"]:
         rarest_html = "".join(
