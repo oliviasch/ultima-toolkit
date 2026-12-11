@@ -5,13 +5,13 @@ from steamapi import (
     MAX_WORKERS,
     SteamError,
     api_get,
-    get_game_achievements,
+    get_game_achievement_sets,
     get_rarity,
     get_schema,
     icon_url,
     text_field,
 )
-from store import load_profile, save_profile
+from store import CACHE_VERSION, load_profile, load_saved, save_profile
 
 LEVEL_POINTS = lambda pct: 1 + (1 if pct < 10 else 0) + (2 if pct < 1 else 0)
 LEVEL_CURVE = lambda n: 12 * max(0, n - 1) ** 1.7  # points required to reach level n
@@ -41,12 +41,70 @@ def empty_game(game):
         "icon": icon_url(appid, game.get("img_icon_url", "")),
         "playtime": game.get("playtime_forever", 0),
         "achievements": [],
+        "sets": [],
         "total": 0,
         "earned": 0,
         "percent": 0.0,
         "points": 0,
         "average_rarity": None,
     }
+
+
+def group_id(entry):
+    try:
+        return int(entry.get("groupid", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def achievement_stats(achievements):
+    total = len(achievements)
+    earned = sum(1 for a in achievements if a["unlocked"])
+    rated = [a["rarity"] for a in achievements if a["unlocked"] and a["rarity"] is not None]
+    return {
+        "total": total,
+        "earned": earned,
+        "percent": round(100 * earned / total, 1) if total else 0.0,
+        "points": sum(a["points"] for a in achievements if a["unlocked"]),
+        "average_rarity": round(sum(rated) / len(rated), 2) if rated else None,
+    }
+
+
+def build_sets(achievements, game_sets):
+    """split a flat achievement list into Steam's achievement sets
+
+    Older games, and any game whose GetGameAchievements call failed, have no
+    set metadata, so they collapse into one set and the UI looks unchanged.
+    """
+    groups = (game_sets or {}).get("groups") or {}
+    order = list(groups)
+    buckets = {groupid: [] for groupid in order}
+    for achievement in achievements:
+        groupid = achievement.get("groupid", 0)
+        if groupid not in buckets:
+            buckets[groupid] = []
+            order.append(groupid)
+        buckets[groupid].append(achievement)
+
+    sets = []
+    for groupid in order:
+        members = buckets.get(groupid) or []
+        if not members:
+            continue
+        group = groups.get(groupid) or {}
+        name = " ".join(str(group.get("localized_name") or "").split())
+        if not name:
+            name = "Base game" if groupid == 0 else f"Achievement set {groupid}"
+        sets.append({
+            "id": groupid,
+            "name": name,
+            "dlc_appid": group.get("dlcappid", 0) or 0,
+            "archived": as_bool(group.get("archived")),
+            "developeronly": as_bool(group.get("developeronly")),
+            "achievements": members,
+            **achievement_stats(members),
+        })
+    return sets
 
 
 def build_game(steamid, game):
@@ -78,25 +136,22 @@ def build_game(steamid, game):
         unlock_error = None
 
     rarity = get_rarity(appid)
-
-    # GetSchemaForGame blanks the description of hidden achievements, so pull the
-    # localized_desc from GetGameAchievements only for games that
-    # actually have hidden stuff
-    secrets = {}
-    if any(as_bool(entry.get("hidden")) for entry in schema):
-        secrets = get_game_achievements(appid) or {}
+    game_sets = get_game_achievement_sets(appid)
+    set_entries = (game_sets or {}).get("achievements") or {}
 
     achievements = []
     for entry in schema:
         name = entry.get("name") or entry.get("apiname")
         if not name:
             continue
+        set_entry = set_entries.get(name, {})
         percent = rarity.get(name)
         earned = name in unlocked
         hidden = as_bool(entry.get("hidden"))
         description = text_field(entry.get("description"))
+        # GetSchemaForGame blanks hidden descriptions; GetGameAchievements keeps them
         if hidden:
-            description = text_field(secrets.get(name, {}).get("localized_desc")) or description
+            description = text_field(set_entry.get("localized_desc")) or description
         achievements.append({
             "name": text_field(entry.get("displayName")) or name,
             "description": description,
@@ -107,6 +162,8 @@ def build_game(steamid, game):
             "unlocktime": unlocked.get(name, {}).get("unlocktime", 0),
             "rarity": percent,
             "points": LEVEL_POINTS(percent if percent is not None else 100),
+            "groupid": group_id(set_entry),
+            "archived": as_bool(set_entry.get("archived")),
         })
 
     total = len(achievements)
@@ -115,8 +172,7 @@ def build_game(steamid, game):
         # schema existed but held no usable entries, so treat it as trophy-less
         return empty_game(game)
 
-    rated = [a["rarity"] for a in achievements if a["unlocked"] and a["rarity"] is not None]
-
+    stats = achievement_stats(achievements)
     return {
         "appid": appid,
         "name": game.get("name", f"App {appid}"),
@@ -124,12 +180,15 @@ def build_game(steamid, game):
         "icon": icon_url(appid, game.get("img_icon_url", "")),
         "playtime": game.get("playtime_forever", 0),
         "achievements": achievements,
+        "sets": build_sets(achievements, game_sets),
         "total": total,
         "earned": earned,
-        "percent": round(100 * earned / total, 1) if total else 0.0,
-        "points": sum(a["points"] for a in achievements if a["unlocked"]),
-        "average_rarity": round(sum(rated) / len(rated), 2) if rated else None,
+        "percent": stats["percent"],
+        "points": stats["points"],
+        "average_rarity": stats["average_rarity"],
     }
+
+
 def build_profile(steamid, force=False):
     if not force:
         saved = load_profile(steamid)
@@ -137,15 +196,18 @@ def build_profile(steamid, force=False):
             saved["from_cache"] = True
             return saved
 
-    # a refresh should not re-fetch completed games: their achievements can no
-    # longer change, so reuse whatever the previous cache already knew about them
-    previous = load_profile(steamid, max_age=None)
+    # ordinary rebuilds can reuse finished games, whose achievements rarely
+    # change, but an explicit Refresh re-checks them for newly added sets
+    previous = load_saved(steamid)
     done_cache = {}
     tags = {}
     if previous:
-        done_cache = {g["appid"]: g for g in previous.get("games", [])
-                      if g.get("percent") == 100 and not g.get("error")}
-        # tags are ours, not steam's, so a refresh has to carry them forward
+        # a normal rebuild can skip finished games, but Refresh must re-check
+        # them: new achievement sets can be added to a finished game later
+        if not force and previous.get("cache_version") == CACHE_VERSION:
+            done_cache = {g["appid"]: g for g in previous.get("games", [])
+                          if g.get("percent") == 100 and not g.get("error")}
+        # tags are ours, not steam's, so a schema change must carry them forward
         if isinstance(previous.get("tags"), dict):
             tags = previous["tags"]
 

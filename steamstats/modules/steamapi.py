@@ -122,17 +122,38 @@ def get_schema(appid):
     return cached(f"schema:{appid}", load)
 
 
-def get_game_achievements(appid, language="english"):
+def get_game_achievement_sets(appid, language="english"):
+    """Fetch a game's achievements with their Steam achievement-set groups.
+
+    GetSchemaForGame lists every achievement but stays flat.  This newer
+    endpoint is the only web API that exposes the sets added in the
+    Achievement Sets update, so it supplies each achievement's `groupid` and
+    the localized set names.
+    """
     def load():
         try:
             response = api_get("IPlayerService", "GetGameAchievements", "v1",
                                appid=appid, language=language)
         except SteamError:
             return None
-        entries = response.get("achievements", [])
-        return {e["internal_name"]: e for e in entries if e.get("internal_name")}
 
-    return cached(f"gameach:{language}:{appid}", load)
+        entries = {}
+        for entry in response.get("achievements", []):
+            name = entry.get("internal_name")
+            if name:
+                entries[name] = entry
+
+        groups = {}
+        for group in response.get("groups", []):
+            try:
+                groupid = int(group.get("groupid", 0))
+            except (TypeError, ValueError):
+                continue
+            groups[groupid] = group
+
+        return {"achievements": entries, "groups": groups}
+
+    return cached(f"gamesets:{language}:{appid}", load)
 
 
 def get_rarity(appid):
