@@ -12,6 +12,11 @@
   --green: #4c6b22;
 }
 
+/* wow my vision is getting bad */
+html {
+  zoom: 1.08;
+}
+
 * {
   box-sizing: border-box;
 }
